@@ -1,0 +1,48 @@
+name: Tech notes
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  book:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build and check
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools=$(mktemp -d)
+          curl -fsSL --retry 3 -o "$tools/mdbook.tgz" \
+            https://github.com/rust-lang/mdBook/releases/download/v0.5.4/mdbook-v0.5.4-x86_64-unknown-linux-gnu.tar.gz
+          echo "3f28de05dafca9d0f2eab99c662116b0e37b89b1d96a08f8f430b9eeae958cd7  $tools/mdbook.tgz" | sha256sum -c -
+          tar -xzf "$tools/mdbook.tgz" -C "$tools" mdbook
+          "$tools/mdbook" build
+          test -s book/index.html
+          test -s book/toc.html
+
+      - name: Publish main
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && vars.PUBLISH_ENABLED == 'true'
+        shell: bash
+        env:
+          KEY: ${{ secrets.NOTES_DEPLOY_KEY }}
+          HOST: ${{ secrets.NOTES_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$KEY" > "$d/key"
+          printf '%s\n' "$HOST" > "$d/hosts"
+          unset KEY HOST
+          tar -C book -czf - . | ssh -T -i "$d/key" \
+            -o BatchMode=yes \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$d/hosts" \
+            potato@172.26.10.10 "publish $GITHUB_SHA"

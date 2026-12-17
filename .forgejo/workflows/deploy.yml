@@ -45,4 +45,4 @@ jobs:
             -o IdentitiesOnly=yes \
             -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$d/hosts" \
-            potato@172.26.10.10 "publish $GITHUB_SHA"
+            potato@host.containers.internal "publish $GITHUB_SHA"

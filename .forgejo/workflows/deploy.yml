@@ -5,6 +5,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: potato-notes-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   book:
     runs-on: ubuntu-latest
@@ -17,18 +21,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tools=$(mktemp -d)
-          curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 \
-            --proxy http://172.26.10.2:7890 -o "$tools/mdbook.tgz" \
-            https://github.com/rust-lang/mdBook/releases/download/v0.5.4/mdbook-v0.5.4-x86_64-unknown-linux-gnu.tar.gz
-          echo "3f28de05dafca9d0f2eab99c662116b0e37b89b1d96a08f8f430b9eeae958cd7  $tools/mdbook.tgz" | sha256sum -c -
-          tar -xzf "$tools/mdbook.tgz" -C "$tools" mdbook
-          "$tools/mdbook" build
+          mdbook --version
+          mdbook build
           test -s book/index.html
           test -s book/toc.html
 
-      - name: Publish main
-        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && vars.PUBLISH_ENABLED == 'true'
+      - name: Build OCI image and deploy
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         shell: bash
         env:
           KEY: ${{ secrets.NOTES_DEPLOY_KEY }}

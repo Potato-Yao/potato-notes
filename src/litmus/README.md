@@ -1,6 +1,6 @@
 # Litmus
 
-这里记录Litmus开发过程中重要的技术和工程实现。
+这里记录Litmus开发过程中重要的技术和工程实现。仓库可见`https://github.com/litmusd`。
 
 Litmus的目标是提供蚁群式的mc bots，不同bot各自有其职业、记忆、技能等，bots协同工作，帮助玩家进行基地建设、仓库维护等工作。litmus bot的定位类似于coding harness，其只负责实现玩家的想法、帮助玩家游戏，并不具备自进化或精密的内部行为。
 

@@ -124,6 +124,12 @@ section还是按照其section coordinate分配slot，如果分配满了就会拒
 
 此外，为了解决上文提到的对DDA等算法缓存不友好的问题，我将masks专门独立出来。
 
+上述设计的好处是显著的：
+
+1. 实现了真正的零拷贝，因为in-place update，engine不需要担心数据被覆盖。
+2. 专门的maska plane，对DDA等需要处理相邻若干section的算法更缓存友好。
+3. 增量修改代价极低（简单的offset计算），解决了频繁少量增量变化section的性能问题。
+
 现版的memory layout是这样的：
 
 ```
@@ -135,8 +141,70 @@ section还是按照其section coordinate分配slot，如果分配满了就会拒
 └─────────────┴──────────────────────┴─────────────┴────────────────┴──────────────┴─────────────────┘
 ``` 
 
-这样设计的好处是显著的：
+offset计算公式：
 
-1. 实现了真正的零拷贝，因为in-place update，engine不需要担心数据被覆盖。
-2. 专门的maska plane，对DDA等需要处理相邻若干section的算法更缓存友好。
-3. 增量修改代价极低（简单的offset计算），解决了频繁少量增量变化section的性能问题。
+```
+meta_offset        = 4096
+masks_offset       = align_up(meta_offset + slot_count * 64, 4096)
+state_ids_offset   = masks_offset + slot_count * 4096
+sky_light_offset   = state_ids_offset + slot_count * 8192
+block_light_offset = sky_light_offset + slot_count * 2048
+total_bytes        = block_light_offset + slot_count * 2048
+```
+
+| 区域 | 起始偏移 | 大小 |
+| --- | --- | --- |
+| `ArenaHeader` | `0` | `4 KiB` (`4,096 B`) |
+| `SlotMeta[16,384]` | `4,096` | `1 MiB` (`1,048,576 B`) |
+| `MasksPlane` | `1,052,672` | `64 MiB` (`67,108,864 B`) |
+| `StateIdsPlane` | `68,161,536` | `128 MiB` (`134,217,728 B`) |
+| `SkyLightPlane` | `202,379,264` | `32 MiB` (`33,554,432 B`) |
+| `BlockLightPlane` | `235,933,696` | `32 MiB` (`33,554,432 B`) |
+| 总计 | — | `257 MiB + 4 KiB` (`269,488,128 B`) |
+
+以及各个部分的详细layout：
+
+ArenaHeader：
+
+| 偏移 | 大小 | 字段 | 类型 | 说明 |
+| --- | --- | --- | --- | --- |
+| `+0` | 8 B | `magic` | `u64` | `0x315353554D54494C`（`"LITMUSS1"` LE） |
+| `+8` | 4 B | `version` | `u32` | `1` |
+| `+12` | 4 B | `slot_count` | `u32` | 槽位总数（2 的正整数次幂） |
+| `+16` | 4 B | `slot_stride` | `u32` | `16384`（单 slot 四平面之和） |
+| `+20` | 4 B | `meta_stride` | `u32` | `64` |
+| `+24` | 8 B | `meta_offset` | `u64` | `4096` |
+| `+32` | 8 B | `data_offset` | `u64` | 兼容字段，等于 `masks_offset` |
+| `+40` | 8 B | `write_seq` | `AtomicU64` | 单调递增写序号 |
+| `+48` | 8 B | `palette_hash` | `AtomicU64` | 方块调色板哈希 |
+| `+56` | 8 B | `masks_offset` | `u64` | `MasksPlane` 起始偏移 |
+| `+64` | 8 B | `state_ids_offset` | `u64` | `StateIdsPlane` 起始偏移 |
+| `+72` | 8 B | `sky_light_offset` | `u64` | `SkyLightPlane` 起始偏移 |
+| `+80` | 8 B | `block_light_offset` | `u64` | `BlockLightPlane` 起始偏移 |
+| `+88..4096` | 4,008 B | reserved | — | 预留，对齐到 4 KiB 页 |
+
+SlotMeta：
+
+| 偏移 | 大小 | 字段 | 类型 | 说明 |
+| --- | --- | --- | --- | --- |
+| `+0` | 8 B | `gen` | `AtomicU64` | `0`=空闲；奇数=写入中/已卸载；偶数 `> 0`=存活 |
+| `+8` | 4 B | `dim_id` | `u32` | 维度 ID（对应 `AUTH_OK.dimensions` 下标） |
+| `+12` | 4 B | `chunk_x` | `i32` | 区块 X |
+| `+16` | 4 B | `section_y` | `i32` | 区块段 Y（`blockY >> 4`） |
+| `+20` | 4 B | `chunk_z` | `i32` | 区块 Z |
+| `+24` | 4 B | `flags` | `AtomicU32` | `bit0=EMPTY`, `bit1=HAS_LIGHT`, `bit2=UNMAPPED` |
+| `+28` | 2 B | `non_empty_count` | `AtomicU16` | 非空气方块数（`0` 时 DDA O(1) 跳过） |
+| `+30..64` | 34 B | reserved | — | 补齐 64 B（cache line 对齐防伪共享） |
+
+四个plane：
+
+```java
+idx = ((y & 15) << 8) | ((z & 15) << 4) | (x & 15)
+```
+
+| 平面 | 单 slot 偏移 | 单 slot 大小 | 元素格式 |
+| --- | --- | --- | --- |
+| `MasksPlane`（热） | `masks_offset + slot * 4096` | `4,096 B` | `u8` 语义掩码（`SOLID=1<<0`, `LIQUID=1<<1`, `CLIMBABLE=1<<2`, `HAZARDOUS=1<<3`, `INTERACTABLE=1<<4`） |
+| `StateIdsPlane`（冷） | `state_ids_offset + slot * 8192` | `8,192 B` | 小端 `u16` 方块 `state_id`（偏移 `+ idx * 2`） |
+| `SkyLightPlane`（冷） | `sky_light_offset + slot * 2048` | `2,048 B` | 4-bit nibble（字节偏移 `+ (idx >> 1)`，偶下标低 4 位，奇下标高 4 位） |
+| `BlockLightPlane`（冷） | `block_light_offset + slot * 2048` | `2,048 B` | 同上，4-bit nibble |

@@ -2,3 +2,6 @@
 title = "Potato's Tech Notes"
 authors = ["rusty-potato"]
 language = "en"
+
+[preprocessor.katex]
+after = ["links"]

@@ -34,17 +34,19 @@ server to engine:
 
 ## 地图信息共享
 
-我们需要将所有bot临近的（实际是以bot玩家为中心的一定半径内的全部已加载chunk）chunk内的所有地图信息，包括每个方块的坐标、方块自身属性、每个方块的光照情况等返回给engine，这是极大的信息量。我们可以通过另开一条UDS，以binary frame来传递地图信息，UDS的throughput理论上能满足我们的需求。但是接收方需要进行额外的方块映射等计算，另外还需要考虑信息的版本号之类的问题。此外，按照这样的设计，server端本就需要复制一遍加载的section的方块信息，传递给engine后engine还需要再开辟内存复制一遍。或许以后进行分布式改造时这时不得不选择的方案，但是现在我们可以认为server和engine都跑在一台linux里。因此我选择了直接使用shared memory（SHM）进行地图信息的传递，实现engine端零拷贝。
+我们需要将所有bot临近的（实际是以bot玩家为中心的一定半径内的全部已加载chunk）chunk内的所有地图信息，包括每个方块的坐标、方块自身属性、每个方块的光照情况等返回给engine，这是极大的信息量。我们可以通过另开一条UDS，以binary frame来传递地图信息，UDS的throughput理论上能满足我们的需求。但是接收方需要进行额外的方块映射等计算，另外还需要考虑信息的版本号之类的问题。此外，按照这样的设计，server端本就需要复制一遍加载的section的方块信息，传递给engine后engine还需要再开辟内存复制一遍。或许以后进行分布式改造时这时不得不选择的方案，但是现在我们可以认为server和engine都跑在一台linux里。因此我选择了直接使用shared memory（SHM）进行地图信息的传递，目的是实现engine端零拷贝。
 
 那么这块SHM的memory layout怎么设计？engine获取地图信息，是为了给bot生成视觉和世界交互。在实际游戏中，我们需要处理的世界往往只是以自己为圆心，向上向下各延伸一定距离的一个圆柱体。因此我们不必要每次都加载、计算一整个chunk，而是仅仅处理一些section（section尺寸为$16\times 16\times 16$，一个chunk按照垂直方向分为若干个section）即可。因此SHM储存的基本单位也应该是section。
 
-考虑到section会有极高的更新频率，我认为这是一个重write的需求，因此初版memory layout的设计主要借鉴了LSM tree的思想，设计成了一个环形、append-only的数据结构。简单来说，它有若干个slot，每个加载的section占据一个slot。无论是加载新的section，还是已加载的section更新时，它都直接写入新的slot。写入位置由
+### 初版ring buffer
+
+考虑到section会有极高的更新频率，我认为这是一个重写入的需求，因此初版memory layout的设计主要借鉴了LSM tree的思想，设计成了一个环形、append-only的数据结构。简单来说，它有若干个slot，每个加载的section占据一个slot。无论是加载新的section，还是已加载的section更新时，它都直接写入新的slot。写入位置由
 
 ```java
 int slot = (int) (writeSeq & slotMask);
 ```
 
-得到。因此这实际是一个环形的，当全部slot都写过后，它会从头开始，覆盖掉原有的数据。
+得到。因此这实际是一个环形的，当全部slot都写过后，它会从头开始，覆盖掉原有的数据。这里就存在一个问题：如何保证engine用于计算的数据不是被覆盖的。这里有两种方法，一是使用seqno之类的标记，engine存入seqno和section coordinate，在计算时和现在slot内的seqno比对，如果不一致就重新获取section信息。或者engine侧将数据拷贝到自己的heap里。这里为了简化实现，选择了后者。
 
 另外，上面所说的都是section内部block的信息，section和slot本身也有一些metadata需要储存，如这个section的坐标$(dim_id, chunk_x, section_y, chunk_z)$、slot是否在写等。显然的，这些信息比section内数据要查询地更频繁。因此为了提升cache locality，我将slot metadata和slot data分成两个slot进行存储。
 
@@ -70,7 +72,7 @@ slot data:
 [14336 .. 16384) block light      ([u8; 2048] 4-bit nibbles)
 ```
 
-最终SHM的memory layout是：
+加上一些SHM本身的metadata，最终SHM的memory layout是：
 
 ```
 0                                                      totalBytes
@@ -84,7 +86,7 @@ slot data:
 
 不过，很多时候读地图信息只是为了计算视觉用来寻路，即知道面前有什么方块能走、什么不能走即可。这里需要大量的计算，如果能在CPU缓存中进行是最好的。
 
-我服务器的CPU是R9 9950X，L3有64MB，将所有slot都加载进去是不可能的，何况x86并不允许explictly把数据搬到CPU缓存里。因此可以看到slot data最开始是u8的`semantic masks`，就是用来存方块的最基本的属性的。这样对寻路算法非常缓存友好。
+我服务器的CPU是R9 9950X，L3是64MB，将所有slot都加载进去是不可能的，何况x86并不允许explictly把数据搬到CPU缓存里。因此可以看到slot data最开始是u8的`semantic masks`，就是用来存方块的最基本的属性的。这样对寻路算法非常缓存友好。
 
 | Bit | 常量名 | 值 | 服务端计算规则（WorldDeltaCollector.java） |
 | --- | --- | --- | --- |
@@ -94,3 +96,47 @@ slot data:
 | `bit 2` | `CLIMBABLE` | `1 << 2` (`0x04`) | `state.is(BlockTags.CLIMBABLE)` |
 | `bit 3` | `HAZARDOUS` | `1 << 3` (`0x08`) | `mat == Material.LAVA \|\| mat == Material.FIRE \|\| mat == Material.CACTUS` |
 | `bit 4` | `INTERACTABLE` | `1 << 4` (`0x10`) | 方块 `descriptionId` 包含 `chest` / `door` / `furnace` / `crafting_table` / `lever` / `button` |
+
+初版ring的设计可见`litmus-mods：66def06（add immutable shared-memory section ring and protocol fields）`和`litmus-engine：ff0ef00（add shm chunk loader and world mirror）`。
+
+### 现版persistent slot pool
+
+从上面的memory layout里能看到，一个section的data需要16KB来存储，这其实挺大的。所以虽然ring buffer对write非常友好，但是engine每次都要拷贝16KB到自己的heap是非常贵的。另外，由于append-only的设计，那些频繁少量增量变化的section（比如在流水、活塞在运动、门在反复开关）会快速地占据slot，每次都要把整个16KB放进新的slot里，而大部分可能甚至完全不会被读到，这也很贵。
+
+另外，我当时在开始写DDA，我发现之前把masks提前到每个slot最前面的方法，对缓存优化的效果其实很小。因为DDA的光线往往要穿透好几个section，所以把物理上连续的section的masks存在一块才是最优的。
+
+为了解决这些问题，我完全重新设计了数据结构。最大的决定是取消了append-only，因为我发现write并不是最重的开销。这样一来，slot就可以持久化了，如果一个section一直没有被卸载，它的更新全部会放在这个slot里，in-place update。
+
+因此新版实际上维护了三个数据结构，一个slot pool记录所有的slot，一个free slot list记录没被占用的slot，一个grace slot queue记录需要被free的slot。
+
+section还是按照其section coordinate分配slot，如果分配满了就会拒绝新的section。当server卸载chunk时，slot pool会将此区块的全部section释放掉。需要注意的是这可能不是最优设计，若SHM分配太小（比如64MB），当大量bot彼此恰好相邻几个区块时，会有大量无用section占用slot，后续可能改为再维护一个LFU。
+
+其实在理论上，现版反而比旧版直观，但是需要维护的东西变多，实现上更复杂。
+
+另外每个slot加入了`FLAG_UNMAPPED`。这样一来，slot的state machine就是：
+
+| `gen` 值 | `FLAG_UNMAPPED` | 含义 |
+| --- | --- | --- |
+| `0` | `0` | 从未使用过的空闲槽位 |
+| 奇数（`gen & 1 == 1`） | `0` | 正在写入中（`publishSection` 过程中），读端视为不可用 |
+| 偶数 `> 0` | `0` | 存活（live），可被零拷贝读取，也可被 `patchBlock` 原地修补 |
+| 奇数（`gen & 1 == 1`） | `1` | 已卸载（retired），等待 `graceQueue` 到期后回到 `freeSlots` |
+
+此外，为了解决上文提到的对DDA等算法缓存不友好的问题，我将masks专门独立出来。
+
+现版的memory layout是这样的：
+
+```
+0                                                                     totalBytes
+├─────────────┬──────────────────────┬─────────────┬────────────────┬──────────────┬─────────────────┐
+│ ArenaHeader │ SlotMeta[slot_count] │ MasksPlane  │ StateIdsPlane  │ SkyLightPlane│ BlockLightPlane │
+│  4,096 B    │ slot_count * 64 B    │ slot_cnt*4K │ slot_cnt*8K    │ slot_cnt*2K  │ slot_cnt*2K     │
+│ [0 .. 4096) │ [metaOff..masksOff)* │ (hot, DDA)  │ (cold, LE u16) │ (cold, 4bit) │ (cold, 4bit)    │
+└─────────────┴──────────────────────┴─────────────┴────────────────┴──────────────┴─────────────────┘
+``` 
+
+这样设计的好处是显著的：
+
+1. 实现了真正的零拷贝，因为in-place update，engine不需要担心数据被覆盖。
+2. 专门的maska plane，对DDA等需要处理相邻若干section的算法更缓存友好。
+3. 增量修改代价极低（简单的offset计算），解决了频繁少量增量变化section的性能问题。

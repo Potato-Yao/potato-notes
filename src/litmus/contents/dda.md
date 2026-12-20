@@ -30,7 +30,7 @@ DDA算法用来生成视觉。它的基本原理就是从bot的一点出发，�
 ## 2. 源码里的 8 个关键优化
 
 ### ① 栈上 `9×9` `LocalChunkGrid` 快照（热路径零 `HashMap`）
-150-L207)：每帧扫描前按 bot 所在区块抓一个半径 4 chunk（64 格最大视距）的固定数组 `[Option<&ChunkColumn>; 81]`。
+每帧扫描前按 bot 所在区块抓一个半径 4 chunk（64 格最大视距）的固定数组 `[Option<&ChunkColumn>; 81]`。
 - 整个 7,200 条射线（`120×60`）扫描期间**零 `HashMap` 查找**，只做 `chunks[lz * 9 + lx]` 直接寻址。
 - 越界判断用无符号合并：`let lx = sx.wrapping_sub(self.cx_min) as u32; if lx >= 9 { ... }`（一次比较同时挡住负数和超界）。
 
@@ -59,7 +59,7 @@ DDA算法用来生成视觉。它的基本原理就是从bot的一点出发，�
 - 需要记录迷雾探索（`FogOfWar`）时传入真实 visitor，复用同一份 DDA 主循环，不产生两份实现也不增加默认开销。
 
 ### ⑦ SoA 射线缓冲与预分配 `HitGrid`（每帧零堆分配）
-`scan_retina_with_visitor`复用外部传入的：
+`scan_retina_with_visitor` 复用外部传入的：
 - `WorldRayBuffer`（按 `dx[]` / `dy[]` / `dz[]` 分开存，顺序访问友好）
 - 行优先 `HitGrid`（直接覆盖写）
 

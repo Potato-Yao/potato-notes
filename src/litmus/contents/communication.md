@@ -4,7 +4,7 @@ litmus server是一个很薄的服务端，其主要工作是高效地将消息�
 
 ## 常规信息传递
 
-为了避免serialize和deserialize的开销，我采用RPC协议直接传递binary frame。目前版本是用流式UDS实现通信了，后续为了分布式设计，会加入gPRC或TCP。
+为了避免serialize和deserialize JSON的开销，我选择直接传递binary frame，使用protobuf。目前版本是用流式UDS实现通信了，后续为了分布式设计，会加入gPRC或TCP。
 
 目前存在的通信内容有：
 
@@ -107,9 +107,9 @@ slot data:
 
 为了解决这些问题，我完全重新设计了数据结构。最大的决定是取消了append-only，因为我发现write并不是最重的开销。这样一来，slot就可以持久化了，如果一个section一直没有被卸载，它的更新全部会放在这个slot里，in-place update。
 
-因此新版实际上维护了三个数据结构，一个slot pool记录所有的slot，一个free slot list记录没被占用的slot，一个grace slot queue记录需要被free的slot。
+因此新版实际上维护了三个数据结构，一个slot pool记录所有active的slot，一个free slot list记录没被占用的slot，一个grace slot queue记录需要被free的slot。
 
-section还是按照其section coordinate分配slot，如果分配满了就会拒绝新的section。当server卸载chunk时，slot pool会将此区块的全部section释放掉。需要注意的是这可能不是最优设计，若SHM分配太小（比如64MB），当大量bot彼此恰好相邻几个区块时，会有大量无用section占用slot，后续可能改为再维护一个LFU。
+section还是按照其section coordinate分配slot，如果分配满了就会拒绝新的section。当server卸载chunk时，slot pool会将此区块的全部section释放掉（注意是先放进grace slot queue，它在若干个tick后才会进行释放）。需要注意的是这可能不是最优设计，若SHM分配太小（比如64MB），当大量bot彼此恰好相邻几个区块时，会有大量无用section占用slot，后续可能改为再维护一个LFU。
 
 其实在理论上，现版反而比旧版直观，但是需要维护的东西变多，实现上更复杂。
 
@@ -126,8 +126,8 @@ section还是按照其section coordinate分配slot，如果分配满了就会拒
 
 上述设计的好处是显著的：
 
-1. 实现了真正的零拷贝，因为in-place update，engine不需要担心数据被覆盖。
-2. 专门的maska plane，对DDA等需要处理相邻若干section的算法更缓存友好。
+1. 实现了真正的零拷贝，因为persustent slit，engine不需要担心数据被覆盖。
+2. 专门的mask plane，实现所谓冷热分离，将最频繁查询的masks独立出来，可以直接放入L3。
 3. 增量修改代价极低（简单的offset计算），解决了频繁少量增量变化section的性能问题。
 
 除此以外还有一些其它的优化，比如全空（所有block都是air）的section会直接标记出来，不占用slot。

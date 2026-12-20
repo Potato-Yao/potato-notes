@@ -32,6 +32,8 @@ server to engine:
 
 ## 地图信息共享
 
+注：源码见`litmus-server`的`ShmSectionRing.java`和`litmus-engine`的`shm.rs`。
+
 我们需要将所有bot临近的（实际是以bot玩家为中心的一定半径内的全部已加载chunk）chunk内的所有地图信息，包括每个方块的坐标、方块自身属性、每个方块的光照情况等返回给engine，这是极大的信息量。我们可以通过另开一条UDS，以binary frame来传递地图信息，UDS的throughput理论上能满足我们的需求。但是接收方需要进行额外的方块映射等计算，另外还需要考虑信息的版本号之类的问题。此外，按照这样的设计，server端本就需要复制一遍加载的section的方块信息，传递给engine后engine还需要再开辟内存复制一遍。或许以后进行分布式改造时这时不得不选择的方案，但是现在我们可以认为server和engine都跑在一台linux里。因此我选择了直接使用shared memory（SHM）进行地图信息的传递，目的是实现engine端零拷贝。
 
 那么这块SHM的memory layout怎么设计？engine获取地图信息，是为了给bot生成视觉和世界交互。在实际游戏中，我们需要处理的世界往往只是以自己为圆心，向上向下各延伸一定距离的一个圆柱体。因此我们不必要每次都加载、计算一整个chunk，而是仅仅处理一些section（section尺寸为$16\times 16\times 16$，一个chunk按照垂直方向分为若干个section）即可。因此SHM储存的基本单位也应该是section。
@@ -127,6 +129,8 @@ section还是按照其section coordinate分配slot，如果分配满了就会拒
 1. 实现了真正的零拷贝，因为in-place update，engine不需要担心数据被覆盖。
 2. 专门的maska plane，对DDA等需要处理相邻若干section的算法更缓存友好。
 3. 增量修改代价极低（简单的offset计算），解决了频繁少量增量变化section的性能问题。
+
+除此以外还有一些其它的优化，比如全空（所有block都是air）的section会直接标记出来，不占用slot。
 
 现版的memory layout是这样的：
 
